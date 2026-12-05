@@ -153,6 +153,26 @@ query Account($accountNumber: String!) {
 }
 
 """
+
+QUERY_CHARGING_PERIODS = """
+query GetBillingPeriods($accountNumber: String!) {
+  account(accountNumber: $accountNumber) {
+    agreements {
+      isActive
+      chargingPeriods(first: 2) {
+        edges {
+          node {
+            fromDate
+            toDate
+            isReversed
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
 QUERY_POWERPACK_BALANCES = """
 query VouchersBalanceDetail($accountNumber: ID!) {
     vouchersBalanceDetail(accountNumber: $accountNumber) {
@@ -891,43 +911,74 @@ class PowershopApiClient:
             parsed = parsed.replace(hour=23, minute=59, second=59)
         return parsed
 
+    async def _get_charging_periods(
+        self, account_id: str
+    ) -> list[tuple[datetime, datetime]]:
+        """Return recent charging periods with exclusive ends in Auckland time."""
+        data = await self._run_query(
+            QUERY_CHARGING_PERIODS, {"accountNumber": account_id}
+        )
+        account = data.get("account") or {}
+        agreement = next(
+            (item for item in (account.get("agreements") or []) if item.get("isActive")),
+            {},
+        )
+        charging_periods = agreement.get("chargingPeriods") or {}
+        periods = []
+        for edge in charging_periods.get("edges") or []:
+            period = edge.get("node") or {}
+            if period.get("isReversed") or not period.get("fromDate") or not period.get("toDate"):
+                continue
+            start = datetime.fromisoformat(period["fromDate"]).astimezone(TIMEZONE)
+            end = datetime.fromisoformat(period["toDate"]).astimezone(TIMEZONE)
+            if start < end:
+                periods.append((start, end))
+        return periods
+
     async def get_billing_dates(self, account_id: str) -> BillingDates:
         billing_dates_data: dict[str, Any] = await self._run_query(
             QUERY_BILLING_DATES, {"accountNumber": account_id}
-        )        
+        )
 
         account = billing_dates_data.get("account") or {}
         billing_options = account.get("billingOptions") or {}
-        next_billing_date: str = billing_options.get("nextBillingDate", "1970-01-01")
-        billing_period_start_date: str = billing_options.get("currentBillingPeriodStartDate", "1970-01-01")
-        billing_period_end_date: str = billing_options.get("currentBillingPeriodEndDate", "1970-01-01")
-        current_start = self._parse_billing_date(billing_period_start_date)
-        current_end = self._parse_billing_date(
-            billing_period_end_date, end_of_day=True
-        )
-        previous_start = current_start - relativedelta(months=1)
-        previous_end = current_end - relativedelta(months=1)
+        next_date = billing_options.get("nextBillingDate")
+        start_date = billing_options.get("currentBillingPeriodStartDate")
+        end_date = billing_options.get("currentBillingPeriodEndDate")
+        if next_date and start_date and end_date:
+            current_start = self._parse_billing_date(start_date)
+            current_end = self._parse_billing_date(end_date, end_of_day=True)
+            next_billing = self._parse_billing_date(next_date)
+            previous_start = current_start - relativedelta(months=1)
+            previous_end = current_end - relativedelta(months=1)
+        else:
+            periods = await self._get_charging_periods(account_id)
+            if not periods:
+                raise ValueError("Powershop returned incomplete billing dates and no charging periods")
+            current_start, next_billing = periods[0]
+            current_end = next_billing - timedelta(seconds=1)
+            previous_start = next(
+                (start for start, end in periods[1:] if end == current_start),
+                current_start - relativedelta(months=1),
+            )
+            previous_end = current_start - timedelta(seconds=1)
+
+        current = {
+            "next_billing_date": next_billing,
+            "billing_period_start_date": current_start,
+            "billing_period_end_date": current_end,
+        }
+        previous = {
+            "billing_period_start_date": previous_start,
+            "billing_period_end_date": previous_end,
+        }
         return {
-             "current": {
-                "datetime": {
-                    "next_billing_date": self._parse_billing_date(next_billing_date),
-                    "billing_period_start_date": current_start,
-                    "billing_period_end_date": current_end,
-                },
-                "string":{
-                    "next_billing_date": next_billing_date, 
-                    "billing_period_start_date": billing_period_start_date,
-                    "billing_period_end_date": billing_period_end_date,
-                }
+            "current": {
+                "datetime": current,
+                "string": {key: value.date().isoformat() for key, value in current.items()},
             },
-             "previous": {
-                "datetime": {
-                    "billing_period_start_date": previous_start,
-                    "billing_period_end_date": previous_end,
-                },
-                "string":{
-                    "billing_period_start_date": previous_start.strftime("%Y-%m-%d"),
-                    "billing_period_end_date": previous_end.strftime("%Y-%m-%d")
-                }
-            }
+            "previous": {
+                "datetime": previous,
+                "string": {key: value.date().isoformat() for key, value in previous.items()},
+            },
         }
